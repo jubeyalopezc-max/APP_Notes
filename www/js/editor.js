@@ -14,6 +14,11 @@ const SIZES = {
   text: [22, 32, 46],   // normal, subtítulo, título (los dos últimos van al índice)
 };
 const HOLD_MS = 550;
+// Lápiz universal (capacitivo): la tablet lo ve igual que un dedo, así que la palma se reconoce por cómo toca.
+const PALM_PX = 80;         // un contacto más ancho que esto (y que el doble de la punta) es la palma
+const STILL_PX = 10;        // menos que esto es un contacto quieto
+const REST_MS = 400;        // un contacto quieto tanto tiempo es la mano apoyada
+const TAP_MS = 280;
 
 const $ = s => document.querySelector(s);
 
@@ -63,6 +68,9 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   const pointers = new Map();
   let action = null;        // {kind: 'draw'|'erase'|'lasso'|'drag'|'resize'|'gesture', ...}
   let penActive = false;
+  const palms = new Set();  // contactos ignorados (palma apoyada) hasta que se levanten
+  let waiting = null;       // dos contactos recién puestos: ¿dos dedos, o lápiz y palma?
+  let tipSize = Infinity;   // el contacto más pequeño visto (punta del lápiz o dedo)
   let selected = [];
   let editingText = null;   // {item, el}
 
@@ -751,7 +759,122 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
 
   function pressureOf(e) {
     if (e.pointerType === 'pen') return Math.max(0.05, Math.min(1, e.pressure || 0.5));
+    if (e.pointerType === 'touch') return speedPressure(e);
     return 0.5;
+  }
+
+  // El lápiz universal no mide presión: se simula con la velocidad (lento, más grueso; rápido, más fino).
+  function speedPressure(e) {
+    const q = action && action.speed;
+    if (!q) return 0.5;
+    const v = Math.hypot(e.clientX - q.x, e.clientY - q.y) / Math.max(1, e.timeStamp - q.t);
+    const target = Math.max(0.3, Math.min(0.64, 0.64 - v * 0.17));
+    q.p += (target - q.p) * 0.2;
+    q.x = e.clientX; q.y = e.clientY; q.t = e.timeStamp;
+    return q.p;
+  }
+
+  // ---------- Lápiz universal: separar la punta, la palma y los gestos ----------
+  const copyEvent = e => ({
+    pointerId: e.pointerId, pointerType: e.pointerType, clientX: e.clientX, clientY: e.clientY,
+    pressure: e.pressure, buttons: e.buttons, button: e.button, timeStamp: e.timeStamp,
+  });
+
+  function isPalm(e) {
+    const size = Math.max(e.width || 0, e.height || 0);
+    if (size > 0) tipSize = Math.min(tipSize, size);
+    // Se compara con la punta porque algunas tablets reportan siempre tamaños grandes.
+    return size > PALM_PX && size > tipSize * 2;
+  }
+
+  function ignoreAsPalm(id) { pointers.delete(id); palms.add(id); }
+
+  // Deshace lo que alcanzó a empezar un contacto que resultó no ser la punta.
+  function cancelAction() {
+    clearTimeout(holdTimer);
+    const a = action;
+    action = null;
+    if (!a) return;
+    if (a.kind === 'erase' && a.changed) items = a.before.items;
+    if (a.kind === 'drag' || a.kind === 'resize') {
+      const before = undoStack.pop();
+      if (before) items = before.items;
+      selected = [].concat(a.orig);
+      updateUndoButtons();
+    }
+    redraw();
+  }
+
+  // Devuelve true si el contacto debe empezar a dibujar ya.
+  function touchDown(e) {
+    if (e.isPrimary && (pointers.size || palms.size)) {
+      // Es el único contacto en pantalla: lo que quedara anotado ya se levantó.
+      pointers.clear(); palms.clear(); clearWaiting(); cancelAction();
+    }
+    if (waiting && waiting.lifted) finishTap();
+    const now = performance.now();
+    if (isPalm(e)) { palms.add(e.pointerId); return false; }
+    const inGesture = action && action.kind === 'gesture';
+    if (waiting) { palms.add(e.pointerId); return false; }
+    const first = [...pointers.entries()][0];
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: now, far: 0, evs: [copyEvent(e)] });
+    if (inGesture) { startGesture(); return false; }
+    if (!first) return true;
+    const [id1, p1] = first;
+    const age = now - p1.t;
+    // Ya se está escribiendo: lo nuevo es la palma que se apoya.
+    if (p1.far > STILL_PX && (age > 120 || p1.far > 30)) { ignoreAsPalm(e.pointerId); return false; }
+    cancelAction();
+    // Estaba quieto hace rato: era la mano apoyada y ahora llega la punta.
+    if (age > REST_MS) { ignoreAsPalm(id1); return true; }
+    waiting = { a: id1, b: e.pointerId, start: now, gap: age, lifted: null, timer: 0 };
+    for (const ptr of pointers.values()) { ptr.wx = ptr.x; ptr.wy = ptr.y; }
+    return false;
+  }
+
+  function clearWaiting() { if (waiting) clearTimeout(waiting.timer); waiting = null; }
+
+  // El contacto `id` es la punta: se dibuja desde donde empezó, sin perder nada.
+  function drawFrom(id) {
+    const evs = pointers.get(id).evs;
+    clearWaiting();
+    for (const other of [...pointers.keys()]) if (other !== id) ignoreAsPalm(other);
+    begin(evs[0]);
+    for (const ev of evs.slice(1)) moveAction(ev);
+  }
+
+  function resolveWaiting() {
+    const moved = id => { const q = pointers.get(id); return q ? Math.hypot(q.x - q.wx, q.y - q.wy) : 0; };
+    const { a, b } = waiting;
+    if (waiting.lifted) {
+      const rest = waiting.lifted.id === a ? b : a;
+      if (moved(rest) > STILL_PX) drawFrom(rest);
+      return;
+    }
+    const ma = moved(a), mb = moved(b), hi = Math.max(ma, mb), lo = Math.min(ma, mb);
+    if (hi >= 14 && lo < hi * 0.25) drawFrom(ma > mb ? a : b);      // uno se mueve y el otro no: lápiz y palma
+    else if (lo >= 8) { clearWaiting(); startGesture(); }            // se mueven los dos: mover o zoom
+  }
+
+  // Un toque corto con la palma apoyada: el punto de una i, una coma.
+  function finishTap() {
+    const { lifted } = waiting;
+    clearWaiting();
+    for (const id of [...pointers.keys()]) ignoreAsPalm(id);
+    begin(lifted.evs[0]);
+    for (const ev of lifted.evs.slice(1)) moveAction(ev);
+    endAction(lifted.id);
+  }
+
+  function liftWaiting(e, ptr) {
+    const now = performance.now();
+    if (waiting.lifted) {
+      const undoTap = now - waiting.start < TAP_MS && waiting.gap < 150;
+      if (undoTap) { clearWaiting(); undo(); toast('Deshecho'); } else finishTap();
+      return;
+    }
+    waiting.lifted = { id: e.pointerId, evs: ptr.evs };
+    waiting.timer = setTimeout(() => { if (waiting) finishTap(); }, Math.max(60, TAP_MS - (now - waiting.start)));
   }
 
   function onDown(e) {
@@ -767,15 +890,21 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
     if (e.pointerType === 'touch') {
       // Mientras el lápiz está en uso, se ignoran los toques (palma).
       if (penActive && action && action.kind !== 'gesture') return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() });
-      const touchDraws = S.fingerDraw && !penActive;
-      if (!touchDraws || pointers.size > 1) {
-        if (action && action.kind === 'draw') action = null; // se cancela el trazo si entra un segundo dedo
+      if (S.fingerDraw && !penActive) {
+        if (!touchDown(e)) return;
+      } else {
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() });
+        if (action && action.kind === 'draw') action = null;
         startGesture();
         return;
       }
     }
     if (e.pointerType === 'mouse' && e.button === 1) { startGesture(e); return; }
+    begin(e);
+  }
+
+  // Empieza lo que haga la herramienta elegida.
+  function begin(e) {
     try { cvLive.setPointerCapture(e.pointerId); } catch {}
     const p = toDoc(e.clientX, e.clientY);
     const tool = isEraserButton(e) ? 'eraser' : S.tool;
@@ -794,6 +923,7 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
         kind: 'draw', tool, color: st.color, width: st.width, t0: performance.now(),
         pts: [p.x, p.y, pressureOf(e)], raw: [{ x: p.x, y: p.y }],
         last: { x: e.clientX, y: e.clientY }, shape: null,
+        speed: { x: e.clientX, y: e.clientY, t: e.timeStamp, p: 0.5 },
       });
       if (tool === 'pen') armHold();
     } else if (tool === 'eraser') {
@@ -845,10 +975,33 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   }
 
   function onMove(e) {
-    if (pointers.has(e.pointerId)) {
-      pointers.set(e.pointerId, { ...pointers.get(e.pointerId), x: e.clientX, y: e.clientY });
+    if (palms.has(e.pointerId)) return;
+    const ptr = pointers.get(e.pointerId);
+    if (ptr) {
+      ptr.x = e.clientX; ptr.y = e.clientY;
       if (action && action.kind === 'gesture') { moveGesture(); return; }
+      if (ptr.evs) {
+        ptr.far = Math.max(ptr.far, Math.hypot(ptr.x - ptr.x0, ptr.y - ptr.y0));
+        // La palma a veces empieza como un punto pequeño y luego se extiende.
+        if (isPalm(e) && performance.now() - ptr.t < 300) {
+          const mine = action && action.pointerId === e.pointerId;
+          const other = waiting && !waiting.lifted && (waiting.a === e.pointerId ? waiting.b : waiting.a);
+          if (other) drawFrom(other);
+          else if (waiting) finishTap();
+          else { if (mine) cancelAction(); ignoreAsPalm(e.pointerId); }
+          return;
+        }
+        if (waiting || ptr.far < 40) {
+          const list = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+          for (const ev of (list.length ? list : [e])) ptr.evs.push(copyEvent(ev));
+        }
+        if (waiting) { resolveWaiting(); return; }
+      }
     }
+    moveAction(e);
+  }
+
+  function moveAction(e) {
     if (!action || action.pointerId !== e.pointerId) return;
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
     if (action.kind === 'draw') {
@@ -905,6 +1058,7 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   }
 
   function onUp(e) {
+    if (palms.delete(e.pointerId)) return;
     if (pointers.has(e.pointerId)) {
       const ptr = pointers.get(e.pointerId);
       pointers.delete(e.pointerId);
@@ -912,9 +1066,14 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
         endGesture(ptr);
         return;
       }
+      if (waiting) { liftWaiting(e, ptr); return; }
     }
     if (e.pointerType === 'pen') penActive = false;
-    if (!action || action.pointerId !== e.pointerId) return;
+    endAction(e.pointerId);
+  }
+
+  function endAction(id) {
+    if (!action || action.pointerId !== id) return;
     clearTimeout(holdTimer);
     const a = action;
     action = null;
@@ -1005,8 +1164,16 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   cvLive.addEventListener('pointermove', onMove);
   cvLive.addEventListener('pointerup', onUp);
   cvLive.addEventListener('pointercancel', e => {
+    if (e.pointerType === 'pen') penActive = false;
+    if (palms.delete(e.pointerId)) return;
     pointers.delete(e.pointerId);
-    if (action && action.pointerId === e.pointerId) { action = null; redraw(); }
+    if (waiting) {
+      // La tablet descartó un contacto (palma): sigue el otro.
+      const rest = [...pointers.keys()][0];
+      if (waiting.lifted) finishTap(); else if (rest !== undefined) drawFrom(rest); else clearWaiting();
+      return;
+    }
+    if (action && action.pointerId === e.pointerId) cancelAction();
     if (action && action.kind === 'gesture' && !pointers.size) action = null;
   });
   cvLive.addEventListener('contextmenu', e => e.preventDefault());
@@ -1722,8 +1889,8 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   function updateFingerButton() {
     const b = $('#ed-finger');
     b.setAttribute('aria-pressed', String(S.fingerDraw));
-    b.title = S.fingerDraw ? 'El dedo dibuja' : 'El dedo mueve la página';
-    b.querySelector('.lbl').textContent = S.fingerDraw ? 'Dedo dibuja' : 'Dedo mueve';
+    b.title = S.fingerDraw ? 'Dibuja con lápiz universal o con el dedo; dos dedos mueven la página' : 'El dedo mueve la página; dibuja el lápiz propio de la tablet';
+    b.querySelector('.lbl').textContent = S.fingerDraw ? 'Lápiz universal' : 'Dedo mueve';
   }
 
   document.querySelectorAll('[data-tool]').forEach(b => b.addEventListener('click', () => setTool(b.dataset.tool)));
@@ -1731,7 +1898,7 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   $('#ed-redo').onclick = redo;
   $('#ed-finger').onclick = () => {
     S.fingerDraw = !S.fingerDraw; S.fingerDrawSetByUser = true; saveSettings(S); updateFingerButton();
-    toast(S.fingerDraw ? 'Ahora el dedo dibuja.' : 'Ahora el dedo mueve la página; dibuja con el lápiz.');
+    toast(S.fingerDraw ? 'Lápiz universal activado: dibuja con él o con el dedo. Dos dedos mueven la página.' : 'Ahora el dedo mueve la página; dibuja el lápiz propio de la tablet.');
   };
   $('#add-page').onclick = addPage;
   selBar.addEventListener('click', e => {
