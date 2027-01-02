@@ -36,8 +36,11 @@ function loadSettings() {
     coverHl: false,       // en modo Estudiar, tapar también lo resaltado
     viewLocked: false,    // hoja bloqueada: no se mueve ni cambia el zoom con gestos
   };
-  try { return { ...def, ...JSON.parse(localStorage.getItem('np-settings') || '{}') }; }
-  catch { return def; }
+  try {
+    const s = { ...def, ...JSON.parse(localStorage.getItem('np-settings') || '{}') };
+    if (s.tool === 'hand') s.tool = 'pen'; // al abrir la app siempre se puede escribir
+    return s;
+  } catch { return def; }
 }
 function saveSettings(s) { try { localStorage.setItem('np-settings', JSON.stringify(s)); } catch {} }
 
@@ -51,7 +54,18 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   const selBar = $('#sel-bar');
   const imgInput = $('#img-input');
 
+  // Herramienta Mover: con un lápiz universal la tablet no distingue el dedo, así que se elige aquí.
+  const handBtn = document.createElement('button');
+  handBtn.dataset.tool = 'hand';
+  handBtn.setAttribute('aria-label', 'Mover la hoja');
+  handBtn.title = 'Mover la hoja con un dedo';
+  handBtn.innerHTML = '<svg><use href="#i-hand"/></svg>';
+  $('.dock .tools').prepend(handBtn);
+  Object.assign($('.dock .tools').style, { maxWidth: '100%', overflowX: 'auto' }); // en pantallas angostas se desliza
+  $('#ed-finger use').setAttribute('href', '#i-pen'); // la mano queda solo para Mover
+
   const S = loadSettings();
+  let toolBeforeHand = 'pen';
   let note = null;          // datos de la nota abierta
   let items = [];
   let pages = 1;
@@ -887,6 +901,15 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
     }
     if (editingText && e.target !== editingText.el) { finishText(); if (S.tool === 'text') return; }
 
+    // Mover: nada raya; un dedo (o el lápiz) arrastra la hoja y dos dedos hacen zoom.
+    if (S.tool === 'hand') {
+      if (e.isPrimary) { pointers.clear(); palms.clear(); clearWaiting(); cancelAction(); }
+      try { cvLive.setPointerCapture(e.pointerId); } catch {}
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() });
+      startGesture();
+      return;
+    }
+
     if (e.pointerType === 'touch') {
       // Mientras el lápiz está en uso, se ignoran los toques (palma).
       if (penActive && action && action.kind !== 'gesture') return;
@@ -1058,6 +1081,7 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   }
 
   function onUp(e) {
+    if (e.pointerType === 'pen') penActive = false;
     if (palms.delete(e.pointerId)) return;
     if (pointers.has(e.pointerId)) {
       const ptr = pointers.get(e.pointerId);
@@ -1068,7 +1092,6 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
       }
       if (waiting) { liftWaiting(e, ptr); return; }
     }
-    if (e.pointerType === 'pen') penActive = false;
     endAction(e.pointerId);
   }
 
@@ -1801,6 +1824,10 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
   function setTool(t) {
     if (t === 'image') { pickImage(); return; }
     finishText();
+    // Tocar la mano otra vez vuelve a la herramienta de antes.
+    if (t === 'hand') {
+      if (S.tool === 'hand') t = toolBeforeHand; else toolBeforeHand = S.tool;
+    }
     S.tool = t; saveSettings(S);
     if (t !== 'select') setSelection([]);
     document.querySelectorAll('[data-tool]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tool === t)));
@@ -1811,6 +1838,14 @@ export function createEditor({ onSave, onClose, toast, askMark, onCapture, isDar
     const t = S.tool === 'magic' ? 'pen' : S.tool;
     const sw = $('#swatches'), sz = $('#sizes');
     sw.innerHTML = ''; sz.innerHTML = '';
+    if (t === 'hand') {
+      const hint = document.createElement('span');
+      hint.className = 'tool-hint';
+      hint.textContent = 'Arrastra con un dedo para mover la hoja. Toca el lápiz para volver a escribir.';
+      sw.append(hint);
+      $('#tool-options').hidden = false;
+      return;
+    }
     if (t === 'study') {
       const seg = document.createElement('div');
       seg.className = 'seg seg-tool';
